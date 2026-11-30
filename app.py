@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from datetime import datetime
+import math
 import re
 from typing import Any
 from xml.sax.saxutils import escape
@@ -72,9 +73,13 @@ def load_history(ticker: str) -> pd.DataFrame:
         actions=False,
         timeout=20,
     )
-    if history.empty or not {"Close", "High", "Low"}.issubset(history.columns):
+    price_columns = ["High", "Low", "Close"]
+    if history.empty or not set(price_columns).issubset(history.columns):
         raise ValueError(f"No daily price history was returned for {ticker}.")
-    history = history.loc[:, ["High", "Low", "Close"]].dropna()
+    columns = price_columns + (["Volume"] if "Volume" in history.columns else [])
+    history = history.loc[:, columns].dropna(subset=price_columns)
+    if "Volume" not in history.columns:
+        history["Volume"] = float("nan")
     if history.empty:
         raise ValueError(f"No closing prices were returned for {ticker}.")
     return history
@@ -121,11 +126,6 @@ def ytd_return(history: pd.DataFrame) -> float | None:
     prior = closes[closes.index < year_start.index[0]]
     base = prior.iloc[-1] if not prior.empty else year_start.iloc[0]
     return float((closes.iloc[-1] / base - 1) * 100)
-
-
-def trailing_months(history: pd.DataFrame, months: int) -> pd.DataFrame:
-    cutoff = pd.Timestamp(history.index[-1]) - pd.DateOffset(months=months)
-    return history.loc[history.index >= cutoff]
 
 
 def daily_return_on_or_before(
@@ -217,6 +217,40 @@ def format_return(value: float | None) -> str:
 
 def format_price(value: float) -> str:
     return f"${value:,.4f}"
+
+
+def format_volume(value: float) -> str:
+    return "Unavailable" if pd.isna(value) or value <= 0 else f"{value:,.0f}"
+
+
+def nice_axis_max(value: float, target_intervals: int = 12) -> float:
+    if not math.isfinite(value) or value <= 0:
+        return 1.0
+    raw_step = value / target_intervals
+    magnitude = 10 ** math.floor(math.log10(raw_step))
+    fraction = raw_step / magnitude
+    step = next(
+        candidate * magnitude
+        for candidate in (1, 2, 5, 10)
+        if candidate >= fraction
+    )
+    return math.ceil(value / step) * step
+
+
+def price_volume_overlap_points(
+    chart_frame: pd.DataFrame,
+    price_axis_max: float,
+    volume_axis_max: float,
+) -> pd.DataFrame:
+    points = chart_frame.loc[
+        chart_frame["Close"].notna()
+        & chart_frame["Volume"].notna()
+        & (chart_frame["Volume"] > 0),
+        ["Date", "Close", "Volume"],
+    ].copy()
+    price_position = points["Close"] / price_axis_max
+    volume_position = points["Volume"] / volume_axis_max
+    return points.loc[volume_position >= price_position]
 
 
 def news_fields(article: dict[str, Any]) -> tuple[str, str, str]:
@@ -347,16 +381,31 @@ def build_history_pdf(
     highest_price = float(history.loc[high_date, "High"])
     lowest_price = float(history.loc[low_date, "Low"])
     table_rows = [
-        ["Date", f"High ({unit})", f"Low ({unit})", f"Close ({unit})", "Daily return"]
+        [
+            "Date",
+            f"High ({unit})",
+            f"Low ({unit})",
+            f"Close ({unit})",
+            "Volume",
+            "Daily return",
+        ]
     ]
+    highest_row = None
+    lowest_row = None
     for timestamp, close in closes.items():
         change = daily_returns.loc[timestamp]
+        volume = history.loc[timestamp, "Volume"] if "Volume" in history else float("nan")
+        if pd.Timestamp(timestamp) == pd.Timestamp(high_date):
+            highest_row = len(table_rows)
+        if pd.Timestamp(timestamp) == pd.Timestamp(low_date):
+            lowest_row = len(table_rows)
         table_rows.append(
             [
                 timestamp.strftime("%Y-%m-%d"),
                 format_price(float(history.loc[timestamp, "High"])),
                 format_price(float(history.loc[timestamp, "Low"])),
                 format_price(float(close)),
+                format_volume(float(volume)),
                 "--" if pd.isna(change) else f"{change:+.2f}%",
             ]
         )
@@ -408,25 +457,47 @@ def build_history_pdf(
 
     table = LongTable(
         table_rows,
-        colWidths=[1.15 * inch, 1.3 * inch, 1.3 * inch, 1.3 * inch, 1.25 * inch],
+        colWidths=[
+            1.1 * inch,
+            1.2 * inch,
+            1.2 * inch,
+            1.2 * inch,
+            1.0 * inch,
+            1.25 * inch,
+        ],
         repeatRows=1,
         hAlign="LEFT",
     )
-    table.setStyle(
-        TableStyle(
+    table_style = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#183153")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("LEADING", (0, 0), (-1, -1), 10),
+        ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#EDF2F7")]),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#CCD5E0")),
+    ]
+    if highest_row is not None:
+        table_style.extend(
             [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#183153")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("LEADING", (0, 0), (-1, -1), 10),
-                ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#EDF2F7")]),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#CCD5E0")),
+                ("BACKGROUND", (1, highest_row), (1, highest_row), colors.HexColor("#FDE68A")),
+                ("TEXTCOLOR", (1, highest_row), (1, highest_row), colors.HexColor("#7C2D12")),
+                ("FONTNAME", (1, highest_row), (1, highest_row), "Helvetica-Bold"),
             ]
         )
+    if lowest_row is not None:
+        table_style.extend(
+            [
+                ("BACKGROUND", (2, lowest_row), (2, lowest_row), colors.HexColor("#CCFBF1")),
+                ("TEXTCOLOR", (2, lowest_row), (2, lowest_row), colors.HexColor("#115E59")),
+                ("FONTNAME", (2, lowest_row), (2, lowest_row), "Helvetica-Bold"),
+            ]
+        )
+    table.setStyle(
+        TableStyle(table_style)
     )
     story.append(table)
 
@@ -524,7 +595,7 @@ custom_asset = st.sidebar.text_input(
     "Or enter another asset name or Yahoo Finance ticker",
     placeholder="Examples: gold, silver, copper, AAPL, BTC-USD",
 )
-chart_range = st.sidebar.selectbox("Chart range", list(CHART_SESSIONS), index=5)
+chart_range = st.sidebar.selectbox("Chart range", list(CHART_SESSIONS), index=0)
 st.sidebar.markdown(
     '<div class="market-footnote">Quotes and headlines are supplied by Yahoo Finance '
     "and may be delayed. Dashboard refreshes every 60 seconds.</div>",
@@ -543,6 +614,12 @@ else:
     ticker, unit, asset_type = ASSETS[selected_name]
     display_name = selected_name
 
+if st.sidebar.button("Refresh data now", type="primary", width="stretch"):
+    load_history.clear()
+    load_current_quote.clear()
+    load_news.clear()
+    st.sidebar.success("Fetching the latest available market data.")
+
 @st.fragment(run_every="60s")
 def render_market_dashboard(
     ticker: str, display_name: str, unit: str, asset_type: str, chart_range: str
@@ -557,6 +634,7 @@ def render_market_dashboard(
 
     latest_close = float(history["Close"].iloc[-1])
     latest_date = history.index[-1]
+    latest_volume = history["Volume"].iloc[-1]
     daily_change = daily_return(history)
     highest_price = float(history["High"].max())
     highest_date = history["High"].idxmax()
@@ -573,11 +651,12 @@ def render_market_dashboard(
     )
 
     st.markdown('<div class="market-section-label">Price snapshot</div>', unsafe_allow_html=True)
-    current_col, high_col, close_col, change_col = st.columns(4)
+    current_col, high_col, close_col, change_col, volume_col = st.columns(5)
     current_col.metric(f"Current price ({unit})", format_price(current_price))
     high_col.metric(f"3-year highest ({unit})", format_price(highest_price))
     close_col.metric(f"Latest close ({unit})", format_price(latest_close))
     change_col.metric("Latest session return", format_return(daily_change))
+    volume_col.metric("Latest session volume", format_volume(latest_volume))
     if quote_time:
         st.caption(
             f"Current price is the latest available intraday quote ({quote_time}); "
@@ -604,21 +683,37 @@ def render_market_dashboard(
         for column, (label, value) in zip(return_cols, row_items):
             column.metric(label, format_return(value))
 
-    three_month_history = trailing_months(history, 3)
-    three_month_high_date = three_month_history["High"].idxmax()
-    three_month_low_date = three_month_history["Low"].idxmin()
-    st.markdown('<div class="market-section-label">Three-month range</div>', unsafe_allow_html=True)
-    range_high_col, range_low_col = st.columns(2)
+    chart = history.tail(CHART_SESSIONS[chart_range]).copy()
+    range_high_date = chart["High"].idxmax()
+    range_low_date = chart["Low"].idxmin()
+    range_volume = chart.loc[chart["Volume"].notna() & (chart["Volume"] > 0), "Volume"]
+    st.markdown(
+        '<div class="market-section-label">Selected chart range</div>',
+        unsafe_allow_html=True,
+    )
+    range_high_col, range_low_col, range_volume_col = st.columns(3)
     range_high_col.metric(
-        f"3-month high ({unit})",
-        format_price(float(three_month_history.loc[three_month_high_date, "High"])),
+        f"{chart_range} high ({unit})",
+        format_price(float(chart.loc[range_high_date, "High"])),
     )
-    range_high_col.caption(f"Daily high on {pd.Timestamp(three_month_high_date).strftime('%Y-%m-%d')}")
+    range_high_col.caption(f"Daily high on {pd.Timestamp(range_high_date).strftime('%Y-%m-%d')}")
     range_low_col.metric(
-        f"3-month low ({unit})",
-        format_price(float(three_month_history.loc[three_month_low_date, "Low"])),
+        f"{chart_range} low ({unit})",
+        format_price(float(chart.loc[range_low_date, "Low"])),
     )
-    range_low_col.caption(f"Daily low on {pd.Timestamp(three_month_low_date).strftime('%Y-%m-%d')}")
+    range_low_col.caption(f"Daily low on {pd.Timestamp(range_low_date).strftime('%Y-%m-%d')}")
+    if range_volume.empty:
+        range_volume_col.metric(f"Highest volume · {chart_range}", "Unavailable")
+    else:
+        highest_volume_date = range_volume.idxmax()
+        range_volume_col.metric(
+            f"Highest volume · {chart_range}",
+            format_volume(float(range_volume.loc[highest_volume_date])),
+        )
+        range_volume_col.caption(
+            f"Close: {format_price(float(chart.loc[highest_volume_date, 'Close']))} · "
+            f"{pd.Timestamp(highest_volume_date).strftime('%Y-%m-%d')}"
+        )
 
     benchmark_changes: dict[str, float | None] = {}
     benchmark_histories: dict[str, pd.DataFrame] = {}
@@ -642,87 +737,146 @@ def render_market_dashboard(
                 benchmark_changes[label] = None
                 benchmark_errors.append(f"{label} ({benchmark_ticker}): {exc}")
 
-    three_month_high_context = describe_price_extreme(
-        three_month_history, "High", "three-month high", unit, asset_type, benchmark_histories
-    )
-    three_month_low_context = describe_price_extreme(
-        three_month_history, "Low", "three-month low", unit, asset_type, benchmark_histories
-    )
-    three_year_high_context = describe_price_extreme(
-        history, "High", "three-year high", unit, asset_type, benchmark_histories
-    )
-    three_year_low_context = describe_price_extreme(
-        history, "Low", "three-year low", unit, asset_type, benchmark_histories
-    )
-
-    chart = history.tail(CHART_SESSIONS[chart_range]).copy()
     chart.index = pd.to_datetime(chart.index).tz_localize(None)
+    chart_high_context = describe_price_extreme(
+        chart, "High", f"{chart_range} high", unit, asset_type, benchmark_histories
+    )
+    chart_low_context = describe_price_extreme(
+        chart, "Low", f"{chart_range} low", unit, asset_type, benchmark_histories
+    )
     st.markdown('<div class="market-section-label">Price history</div>', unsafe_allow_html=True)
     with st.container(border=True):
-        st.markdown(f"### Closing price · {chart_range}")
-        chart_frame = chart["Close"].rename_axis("Date").reset_index()
-        price_chart = (
+        st.markdown(f"### Closing price and trading volume · {chart_range}")
+        chart_frame = chart[["Close", "Volume"]].rename_axis("Date").reset_index()
+        price_axis_max = nice_axis_max(float(chart_frame["Close"].max()))
+        volume_axis_max = nice_axis_max(float(chart_frame["Volume"].max()))
+        price_line = (
             alt.Chart(chart_frame)
             .mark_line(color="#087f75", strokeWidth=2)
             .encode(
                 x=alt.X("Date:T", axis=alt.Axis(title=None)),
-                y=alt.Y("Close:Q", axis=alt.Axis(format="$,.2f", title=unit)),
+                y=alt.Y(
+                    "Close:Q",
+                    axis=alt.Axis(format="$,.2f", title=unit),
+                    scale=alt.Scale(
+                        domain=[0, price_axis_max],
+                        nice=False,
+                        zero=True,
+                    ),
+                ),
                 tooltip=[
                     alt.Tooltip("Date:T", title="Date", format="%b %d, %Y"),
                     alt.Tooltip("Close:Q", title=unit, format="$,.4f"),
                 ],
             )
-            .properties(height=360)
         )
-        st.altair_chart(price_chart, width="stretch")
-        download_month_col, download_year_col = st.columns(2)
-        with download_month_col:
-            st.download_button(
-                "Download 3-month data as PDF",
-                data=build_history_pdf(
-                    three_month_history,
-                    display_name,
-                    ticker,
-                    unit,
-                    "Three-Month",
-                    three_month_high_context,
-                    three_month_low_context,
-                ),
-                file_name=f"{re.sub(r'[^A-Za-z0-9._-]+', '_', ticker)}-3-month-price-history.pdf",
-                mime="application/pdf",
-                width="stretch",
+        overlap_frame = price_volume_overlap_points(
+            chart_frame,
+            price_axis_max,
+            volume_axis_max,
+        )
+        price_chart_layers = [price_line]
+        if not overlap_frame.empty:
+            price_markers = (
+                alt.Chart(overlap_frame)
+                .mark_circle(
+                    color="#e53935",
+                    size=80,
+                    stroke="#ffffff",
+                    strokeWidth=1,
+                )
+                .encode(
+                    x=alt.X("Date:T"),
+                    y=alt.Y(
+                        "Close:Q",
+                        scale=alt.Scale(
+                            domain=[0, price_axis_max],
+                            nice=False,
+                            zero=True,
+                        ),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("Date:T", title="Date", format="%b %d, %Y"),
+                        alt.Tooltip("Close:Q", title=f"Price ({unit})", format="$,.2f"),
+                        alt.Tooltip("Volume:Q", title="Volume", format=",.0f"),
+                    ],
+                )
             )
-        with download_year_col:
-            st.download_button(
-                "Download 3-year data as PDF",
-                data=build_history_pdf(
-                    history,
-                    display_name,
-                    ticker,
-                    unit,
-                    "Three-Year",
-                    three_year_high_context,
-                    three_year_low_context,
-                ),
-                file_name=f"{re.sub(r'[^A-Za-z0-9._-]+', '_', ticker)}-3-year-price-history.pdf",
-                mime="application/pdf",
-                width="stretch",
+            price_chart_layers.append(price_markers)
+        price_chart = alt.layer(*price_chart_layers).properties(height=360)
+        date_zoom = alt.selection_interval(bind="scales", encodings=["x"])
+        volume_chart_frame = chart_frame.loc[
+            chart_frame["Volume"].notna() & (chart_frame["Volume"] > 0),
+            ["Date", "Volume"],
+        ]
+        if volume_chart_frame.empty:
+            st.altair_chart(price_chart.add_params(date_zoom), width="stretch")
+            st.info("Trading volume is unavailable for this asset and date range.")
+        else:
+            volume_bars = (
+                alt.Chart(volume_chart_frame)
+                .mark_bar(color="#6f8fb5", opacity=0.35)
+                .encode(
+                    x=alt.X("Date:T", axis=alt.Axis(title=None)),
+                    y=alt.Y(
+                        "Volume:Q",
+                        axis=alt.Axis(
+                            format="~s",
+                            title="Volume (shares / contracts)",
+                            orient="right",
+                        ),
+                        scale=alt.Scale(
+                            domain=[0, volume_axis_max],
+                            nice=False,
+                            zero=True,
+                        ),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("Date:T", title="Date", format="%b %d, %Y"),
+                        alt.Tooltip("Volume:Q", title="Volume", format=",.0f"),
+                    ],
+                )
             )
+            price_and_volume_chart = (
+                alt.layer(volume_bars, price_chart)
+                .resolve_scale(y="independent")
+                .add_params(date_zoom)
+                .properties(height=360)
+            )
+            st.altair_chart(price_and_volume_chart, width="stretch")
+        st.download_button(
+            f"Download {chart_range} data as PDF",
+            data=build_history_pdf(
+                chart,
+                display_name,
+                ticker,
+                unit,
+                chart_range.title(),
+                chart_high_context,
+                chart_low_context,
+            ),
+            file_name=(
+                f"{re.sub(r'[^A-Za-z0-9._-]+', '_', ticker)}-"
+                f"{chart_range.replace(' ', '-').lower()}-price-history.pdf"
+            ),
+            mime="application/pdf",
+            width="stretch",
+        )
 
     st.markdown('<div class="market-section-label">Price explanations</div>', unsafe_allow_html=True)
 
     context_col, headlines_col = st.columns([1, 1.15], gap="large")
     with context_col:
         with st.container(border=True):
-            st.markdown("### Three-month highs and lows")
+            st.markdown(f"### Highs and lows · {chart_range}")
             st.caption(
                 "Price action and broad-market indicators are clues, not proof of a catalyst."
             )
-            with st.expander("Why the three-month high?", expanded=True):
-                for note in three_month_high_context:
+            with st.expander(f"Why the {chart_range} high?", expanded=True):
+                for note in chart_high_context:
                     st.markdown(f"- {note}")
-            with st.expander("Why the three-month low?", expanded=True):
-                for note in three_month_low_context:
+            with st.expander(f"Why the {chart_range} low?", expanded=True):
+                for note in chart_low_context:
                     st.markdown(f"- {note}")
             st.markdown("#### Latest-session context")
             for note in movement_context(asset_type, daily_change, benchmark_changes):
