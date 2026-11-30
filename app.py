@@ -232,7 +232,7 @@ def format_return(value: float | None) -> str:
 
 
 def format_price(value: float) -> str:
-    return f"${value:,.4f}"
+    return f"${value:,.2f}"
 
 
 def format_volume(value: float) -> str:
@@ -722,6 +722,7 @@ def render_market_dashboard(
         unsafe_allow_html=True,
     )
     range_high_col, range_low_col, range_volume_col = st.columns(3)
+   
     range_high_col.metric(
         f"{chart_range} high ({unit})",
         format_price(float(chart.loc[range_high_date, "High"])),
@@ -796,7 +797,9 @@ def render_market_dashboard(
                 ),
                 tooltip=[
                     alt.Tooltip("Date:T", title="Date", format="%b %d, %Y"),
-                    alt.Tooltip("Close:Q", title=unit, format="$,.4f"),
+                    alt.Tooltip("Close:Q", title=f"Price ({unit})", format="$,.2f"),
+                    alt.Tooltip("Volume:Q", title="Volume", format=",.0f"),
+                    
                 ],
             )
         )
@@ -863,6 +866,7 @@ def render_market_dashboard(
                     ),
                     tooltip=[
                         alt.Tooltip("Date:T", title="Date", format="%b %d, %Y"),
+                        alt.Tooltip("Close:Q", title=f"Price ({unit})", format="$,.2f"),
                         alt.Tooltip("Volume:Q", title="Volume", format=",.0f"),
                     ],
                 )
