@@ -50,6 +50,7 @@ BENCHMARKS = {
 }
 RETURN_SESSIONS = {"1 day": 1, "1 week": 5, "1 month": 21, "3 months": 63}
 CHART_SESSIONS = {
+    "Today": 1,
     "1 month": 21,
     "3 months": 63,
     "6 months": 126,
@@ -86,7 +87,9 @@ def load_history(ticker: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=45, show_spinner=False)
-def load_current_quote(ticker: str) -> tuple[float | None, str | None, str | None]:
+def load_current_quote(
+    ticker: str,
+) -> tuple[float | None, float | None, float | None, float | None, str | None, str | None]:
     try:
         intraday = yf.Ticker(ticker).history(
             period="1d",
@@ -96,14 +99,27 @@ def load_current_quote(ticker: str) -> tuple[float | None, str | None, str | Non
             timeout=15,
         )
     except Exception as exc:
-        return None, None, str(exc)
+        return None, None, None, None, None, str(exc)
     if intraday.empty or "Close" not in intraday:
-        return None, None, "Yahoo Finance returned no intraday quote."
+        return None, None, None, None, None, "Yahoo Finance returned no intraday quote."
     closes = intraday["Close"].dropna()
     if closes.empty:
-        return None, None, "Yahoo Finance returned no valid intraday price."
+        return None, None, None, None, None, "Yahoo Finance returned no valid intraday price."
     quote_time = pd.Timestamp(closes.index[-1]).strftime("%Y-%m-%d %H:%M %Z")
-    return float(closes.iloc[-1]), quote_time, None
+    today_high = float(intraday["High"].dropna().max()) if "High" in intraday else None
+    today_low = float(intraday["Low"].dropna().min()) if "Low" in intraday else None
+
+    try:
+        fast_info = yf.Ticker(ticker).fast_info
+        current_price = float(fast_info.get("lastPrice"))
+        today_high = float(fast_info.get("dayHigh", today_high)) if fast_info.get("dayHigh") is not None else today_high
+        today_low = float(fast_info.get("dayLow", today_low)) if fast_info.get("dayLow") is not None else today_low
+        previous_close = float(fast_info.get("previousClose")) if fast_info.get("previousClose") is not None else None
+    except Exception:
+        current_price = float(closes.iloc[-1])
+        previous_close = None
+
+    return current_price, today_high, today_low, previous_close, quote_time, None
 
 
 def percent_return(history: pd.DataFrame, sessions: int) -> float | None:
@@ -595,7 +611,11 @@ custom_asset = st.sidebar.text_input(
     "Or enter another asset name or Yahoo Finance ticker",
     placeholder="Examples: gold, silver, copper, AAPL, BTC-USD",
 )
-chart_range = st.sidebar.selectbox("Chart range", list(CHART_SESSIONS), index=0)
+chart_range = st.sidebar.selectbox(
+    "Chart range",
+    list(CHART_SESSIONS),
+    index=list(CHART_SESSIONS).index("Today"),
+)
 st.sidebar.markdown(
     '<div class="market-footnote">Quotes and headlines are supplied by Yahoo Finance '
     "and may be delayed. Dashboard refreshes every 60 seconds.</div>",
@@ -632,14 +652,27 @@ def render_market_dashboard(
         st.info("Check the ticker and your internet connection, then try again.")
         st.stop()
 
-    latest_close = float(history["Close"].iloc[-1])
+    today = datetime.now().date()
+    latest_history_date = pd.Timestamp(history.index[-1]).date()
+    close_index = -2 if latest_history_date == today and len(history) >= 2 else -1
+    latest_close = float(history["Close"].iloc[close_index])
+    latest_close_date = history.index[close_index]
     latest_date = history.index[-1]
     latest_volume = history["Volume"].iloc[-1]
     daily_change = daily_return(history)
-    highest_price = float(history["High"].max())
-    highest_date = history["High"].idxmax()
-    current_quote, quote_time, quote_error = load_current_quote(ticker)
+    (
+        current_quote,
+        today_high,
+        today_low,
+        previous_close,
+        quote_time,
+        quote_error,
+    ) = load_current_quote(ticker)
     current_price = current_quote if current_quote is not None else latest_close
+    today_high = today_high if today_high is not None else float(history["High"].iloc[-1])
+    today_low = today_low if today_low is not None else float(history["Low"].iloc[-1])
+    if current_quote is not None:
+        daily_change = float((current_quote / latest_close - 1) * 100)
 
     st.markdown(
         f'<div class="market-hero"><div><div class="market-kicker">COMMODITY MARKET OVERVIEW</div>'
@@ -653,25 +686,22 @@ def render_market_dashboard(
     st.markdown('<div class="market-section-label">Price snapshot</div>', unsafe_allow_html=True)
     current_col, high_col, close_col, change_col, volume_col = st.columns(5)
     current_col.metric(f"Current price ({unit})", format_price(current_price))
-    high_col.metric(f"3-year highest ({unit})", format_price(highest_price))
+    high_col.metric(f"Today's high ({unit})", format_price(today_high))
     close_col.metric(f"Latest close ({unit})", format_price(latest_close))
     change_col.metric("Latest session return", format_return(daily_change))
     volume_col.metric("Latest session volume", format_volume(latest_volume))
     if quote_time:
         st.caption(
             f"Current price is the latest available intraday quote ({quote_time}); "
-            f"the highest daily high occurred on {highest_date.strftime('%Y-%m-%d')}. "
-            f"Daily close date: {latest_date.strftime('%Y-%m-%d')}."
+            f"Today's high occurred on {latest_date.strftime('%Y-%m-%d')}. "
+            f"Latest close date: {latest_close_date.strftime('%Y-%m-%d')}."
         )
     else:
         st.warning(
             f"Intraday price unavailable: {quote_error} "
             f"Showing the latest daily close instead ({latest_date.strftime('%Y-%m-%d')})."
         )
-        st.caption(
-            f"The highest daily high in the three-year history occurred on "
-            f"{highest_date.strftime('%Y-%m-%d')}."
-        )
+        st.caption(f"Today's high occurred on {latest_date.strftime('%Y-%m-%d')}.")
 
     returns = {label: percent_return(history, sessions) for label, sessions in RETURN_SESSIONS.items()}
     returns["Year to date"] = ytd_return(history)

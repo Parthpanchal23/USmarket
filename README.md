@@ -30,3 +30,9 @@ python -m streamlit run app.py
 
 Yahoo Finance data can be delayed, incomplete, or unavailable. Market indicators and headlines
 provide context, not verified causal attribution or investment advice.
+
+
+
+Deploay here
+
+https://usmarket-als2.onrender.com/
