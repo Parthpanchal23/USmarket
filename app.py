@@ -705,13 +705,13 @@ def render_market_dashboard(
 
     returns = {label: percent_return(history, sessions) for label, sessions in RETURN_SESSIONS.items()}
     returns["Year to date"] = ytd_return(history)
-    st.markdown('<div class="market-section-label">Performance</div>', unsafe_allow_html=True)
-    return_items = list(returns.items())
-    for start in range(0, len(return_items), 3):
-        row_items = return_items[start : start + 3]
-        return_cols = st.columns(len(row_items))
-        for column, (label, value) in zip(return_cols, row_items):
-            column.metric(label, format_return(value))
+    # st.markdown('<div class="market-section-label">Performance</div>', unsafe_allow_html=True)
+    # return_items = list(returns.items())
+    # for start in range(0, len(return_items), 3):
+    #     row_items = return_items[start : start + 3]
+    #     return_cols = st.columns(len(row_items))
+    #     for column, (label, value) in zip(return_cols, row_items):
+    #         column.metric(label, format_return(value))
 
     chart = history.tail(CHART_SESSIONS[chart_range]).copy()
     range_high_date = chart["High"].idxmax()
@@ -840,7 +840,7 @@ def render_market_dashboard(
         date_zoom = alt.selection_interval(bind="scales", encodings=["x"])
         volume_chart_frame = chart_frame.loc[
             chart_frame["Volume"].notna() & (chart_frame["Volume"] > 0),
-            ["Date", "Volume"],
+            ["Date", "Close", "Volume"],
         ]
         if volume_chart_frame.empty:
             st.altair_chart(price_chart.add_params(date_zoom), width="stretch")
