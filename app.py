@@ -4,6 +4,7 @@ from io import BytesIO
 from datetime import datetime
 import math
 import re
+from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -84,6 +85,45 @@ def load_history(ticker: str) -> pd.DataFrame:
     if history.empty:
         raise ValueError(f"No closing prices were returned for {ticker}.")
     return history
+
+
+@st.cache_data(ttl=45, show_spinner=False)
+def load_five_year_history(ticker: str) -> pd.DataFrame:
+    today = datetime.now().date()
+    try:
+        start_date = today.replace(year=today.year - 5)
+    except ValueError:
+        start_date = today.replace(year=today.year - 5, month=2, day=28)
+    history = yf.Ticker(ticker).history(
+        start=start_date.isoformat(),
+        interval="1d",
+        auto_adjust=False,
+        actions=False,
+        timeout=20,
+    )
+    required_columns = ["High", "Low", "Close"]
+    if history.empty or not set(required_columns).issubset(history.columns):
+        raise ValueError(f"No five-year daily price history was returned for {ticker}.")
+    columns = [
+        column
+        for column in ["Open", "High", "Low", "Close", "Adj Close", "Volume"]
+        if column in history.columns
+    ]
+    history = history.loc[:, columns].dropna(subset=required_columns)
+    if history.empty:
+        raise ValueError(f"No valid five-year daily prices were returned for {ticker}.")
+    return history
+
+
+def save_history_csv(history: pd.DataFrame, ticker: str) -> Path:
+    safe_ticker = re.sub(r"[^A-Za-z0-9._-]+", "_", ticker)
+    csv_path = Path(__file__).resolve().parent / "data" / "price_history" / f"{safe_ticker}-5-year.csv"
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    csv_path.write_text(
+        history.to_csv(index_label="Date", date_format="%Y-%m-%d"),
+        encoding="utf-8",
+    )
+    return csv_path
 
 
 @st.cache_data(ttl=45, show_spinner=False)
@@ -636,6 +676,7 @@ else:
 
 if st.sidebar.button("Refresh data now", type="primary", width="stretch"):
     load_history.clear()
+    load_five_year_history.clear()
     load_current_quote.clear()
     load_news.clear()
     st.sidebar.success("Fetching the latest available market data.")
@@ -647,10 +688,17 @@ def render_market_dashboard(
     try:
         with st.spinner("Loading price history..."):
             history = load_history(ticker)
+            five_year_history = load_five_year_history(ticker)
     except Exception as exc:
         st.error(f"Could not load prices for {ticker}: {exc}")
         st.info("Check the ticker and your internet connection, then try again.")
         st.stop()
+
+    try:
+        history_csv_path = save_history_csv(five_year_history, ticker)
+    except OSError as exc:
+        history_csv_path = None
+        st.warning(f"Could not save the five-year CSV for {ticker}: {exc}")
 
     today = datetime.now().date()
     latest_history_date = pd.Timestamp(history.index[-1]).date()
@@ -702,6 +750,47 @@ def render_market_dashboard(
             f"Showing the latest daily close instead ({latest_date.strftime('%Y-%m-%d')})."
         )
         st.caption(f"Today's high occurred on {latest_date.strftime('%Y-%m-%d')}.")
+
+    st.markdown(
+        '<div class="market-section-label">5-year price history</div>',
+        unsafe_allow_html=True,
+    )
+    five_year_high_date = five_year_history["High"].idxmax()
+    five_year_low_date = five_year_history["Low"].idxmin()
+    five_year_high_col, five_year_low_col = st.columns(2)
+    five_year_high_col.metric(
+        f"5-year high ({unit})",
+        format_price(float(five_year_history.loc[five_year_high_date, "High"])),
+    )
+    five_year_high_col.caption(
+        f"Daily high on {pd.Timestamp(five_year_high_date).strftime('%Y-%m-%d')}"
+    )
+    five_year_low_col.metric(
+        f"5-year low ({unit})",
+        format_price(float(five_year_history.loc[five_year_low_date, "Low"])),
+    )
+    five_year_low_col.caption(
+        f"Daily low on {pd.Timestamp(five_year_low_date).strftime('%Y-%m-%d')}"
+    )
+    if history_csv_path is not None:
+        st.caption(f"CSV saved to `{history_csv_path.relative_to(Path(__file__).resolve().parent)}`")
+    csv_data = five_year_history.to_csv(
+        index_label="Date",
+        date_format="%Y-%m-%d",
+    ).encode("utf-8")
+    st.download_button(
+        "Download 5-year price data as CSV",
+        data=csv_data,
+        file_name=f"{re.sub(r'[^A-Za-z0-9._-]+', '_', ticker)}-5-year.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+    with st.expander("View daily 5-year price data"):
+        st.dataframe(
+            five_year_history.rename_axis("Date").reset_index(),
+            hide_index=True,
+            width="stretch",
+        )
 
     returns = {label: percent_return(history, sessions) for label, sessions in RETURN_SESSIONS.items()}
     returns["Year to date"] = ytd_return(history)

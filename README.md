@@ -6,7 +6,9 @@ volume, 1-day/1-week/1-month/3-month/YTD returns, and price and volume charts wi
 three years. Volume may be unavailable for some Yahoo Finance tickers. It also provides
 selected-chart-range high/low values and context, broad market indicators, and recent related
 headlines. The selected-range summary also shows the highest-volume session and its closing
-price. The chart overlays closing price and daily trading volume.
+price. For the selected market, it displays five years of daily price data and the period's
+high/low values, saves the data to `data/price_history/<ticker>-5-year.csv`, and provides a CSV
+download. The chart overlays closing price and daily trading volume.
 Download a PDF containing the selected chart range's daily high/low/close, volume, returns, and
 high/low context.
 
