@@ -58,6 +58,7 @@ CHART_SESSIONS = {
     "1 year": 252,
     "2 years": 504,
     "3 years": 756,
+    "5 years": 1260,
 }
 
 
@@ -802,7 +803,12 @@ def render_market_dashboard(
     #     for column, (label, value) in zip(return_cols, row_items):
     #         column.metric(label, format_return(value))
 
-    chart = history.tail(CHART_SESSIONS[chart_range]).copy()
+    chart_history = (
+        five_year_history
+        if chart_range == "5 years"
+        else history
+    )
+    chart = chart_history.tail(CHART_SESSIONS[chart_range]).copy()
     range_high_date = chart["High"].idxmax()
     range_low_date = chart["Low"].idxmin()
     range_volume = chart.loc[chart["Volume"].notna() & (chart["Volume"] > 0), "Volume"]
