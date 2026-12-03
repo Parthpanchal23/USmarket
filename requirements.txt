@@ -4,7 +4,7 @@ yfinance>=0.2.54
 reportlab>=4.0
 altair>=5.0
 
-import requests
+# import requests
 
 # response = requests.get(
 #     "https://api.oilpriceapi.com/v1/prices/latest?by_code=BRENT_CRUDE_USD",
