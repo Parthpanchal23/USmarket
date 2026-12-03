@@ -3,6 +3,7 @@ from __future__ import annotations
 from io import BytesIO
 from datetime import datetime
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from xml.sax.saxutils import escape
 
 import altair as alt
 import pandas as pd
+import requests
 import streamlit as st
 import yfinance as yf
 from reportlab.lib import colors
@@ -161,6 +163,41 @@ def load_current_quote(
         previous_close = None
 
     return current_price, today_high, today_low, previous_close, quote_time, None
+
+
+@st.cache_data(ttl=45, show_spinner=False)
+def load_brent_api_quote() -> tuple[float, str, str, str]:
+    token = os.environ.get("OILPRICEAPI_TOKEN")
+    if not token:
+        raise RuntimeError("OILPRICEAPI_TOKEN is not configured.")
+
+    response = requests.get(
+        "https://api.oilpriceapi.com/v1/prices/latest?by_code=BRENT_CRUDE_USD",
+        headers={"Authorization": f"Token {token}"},
+        timeout=10,
+    )
+    response.raise_for_status()
+
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        raise ValueError("OilPriceAPI returned an unexpected response.")
+    data = payload["data"]
+    if data.get("code") != "BRENT_CRUDE_USD":
+        raise ValueError("OilPriceAPI returned a quote for an unexpected market.")
+
+    try:
+        price = float(data["price"])
+        currency = data["currency"]
+        unit = data["unit"]
+        as_of = data.get("as_of") or data["created_at"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("OilPriceAPI response is missing required price details.") from exc
+    if not math.isfinite(price) or not all(
+        isinstance(value, str) and value for value in (currency, unit, as_of)
+    ):
+        raise ValueError("OilPriceAPI returned invalid price details.")
+
+    return price, currency, unit, as_of
 
 
 def percent_return(history: pd.DataFrame, sessions: int) -> float | None:
@@ -679,6 +716,7 @@ if st.sidebar.button("Refresh data now", type="primary", width="stretch"):
     load_history.clear()
     load_five_year_history.clear()
     load_current_quote.clear()
+    load_brent_api_quote.clear()
     load_news.clear()
     st.sidebar.success("Fetching the latest available market data.")
 
@@ -717,10 +755,23 @@ def render_market_dashboard(
         quote_time,
         quote_error,
     ) = load_current_quote(ticker)
-    current_price = current_quote if current_quote is not None else latest_close
+    brent_api_quote = None
+    brent_api_error = None
+    if ticker == "BZ=F":
+        try:
+            brent_api_quote = load_brent_api_quote()
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            brent_api_error = str(exc)
+
+    current_price_unit = unit
+    if brent_api_quote is not None:
+        current_price, api_currency, api_unit, api_as_of = brent_api_quote
+        current_price_unit = f"{api_currency}/{api_unit}"
+    else:
+        current_price = current_quote if current_quote is not None else latest_close
     today_high = today_high if today_high is not None else float(history["High"].iloc[-1])
     today_low = today_low if today_low is not None else float(history["Low"].iloc[-1])
-    if current_quote is not None:
+    if current_quote is not None and brent_api_quote is None:
         daily_change = float((current_quote / latest_close - 1) * 100)
 
     st.markdown(
@@ -734,12 +785,18 @@ def render_market_dashboard(
 
     st.markdown('<div class="market-section-label">Price snapshot</div>', unsafe_allow_html=True)
     current_col, high_col, close_col, change_col, volume_col = st.columns(5)
-    current_col.metric(f"Current price ({unit})", format_price(current_price))
+    current_col.metric(f"Current price ({current_price_unit})", format_price(current_price))
     high_col.metric(f"Today's high ({unit})", format_price(today_high))
     close_col.metric(f"Latest close ({unit})", format_price(latest_close))
     change_col.metric("Latest session return", format_return(daily_change))
     volume_col.metric("Latest session volume", format_volume(latest_volume))
-    if quote_time:
+    if brent_api_quote is not None:
+        st.caption(
+            f"Current Brent price is from OilPriceAPI (as of {api_as_of}); "
+            f"high, low, and historical prices are from Yahoo Finance. "
+            f"Latest close date: {latest_close_date.strftime('%Y-%m-%d')}."
+        )
+    elif quote_time:
         st.caption(
             f"Current price is the latest available intraday quote ({quote_time}); "
             f"Today's high occurred on {latest_date.strftime('%Y-%m-%d')}. "
@@ -751,50 +808,56 @@ def render_market_dashboard(
             f"Showing the latest daily close instead ({latest_date.strftime('%Y-%m-%d')})."
         )
         st.caption(f"Today's high occurred on {latest_date.strftime('%Y-%m-%d')}.")
-
-    st.markdown(
-        '<div class="market-section-label">5-year price history</div>',
-        unsafe_allow_html=True,
-    )
-    five_year_high_date = five_year_history["High"].idxmax()
-    five_year_low_date = five_year_history["Low"].idxmin()
-    five_year_high_col, five_year_low_col = st.columns(2)
-    five_year_high_col.metric(
-        f"5-year high ({unit})",
-        format_price(float(five_year_history.loc[five_year_high_date, "High"])),
-    )
-    five_year_high_col.caption(
-        f"Daily high on {pd.Timestamp(five_year_high_date).strftime('%Y-%m-%d')}"
-    )
-    five_year_low_col.metric(
-        f"5-year low ({unit})",
-        format_price(float(five_year_history.loc[five_year_low_date, "Low"])),
-    )
-    five_year_low_col.caption(
-        f"Daily low on {pd.Timestamp(five_year_low_date).strftime('%Y-%m-%d')}"
-    )
-    if history_csv_path is not None:
-        st.caption(f"CSV saved to `{history_csv_path.relative_to(Path(__file__).resolve().parent)}`")
-    csv_data = five_year_history.to_csv(
-        index_label="Date",
-        date_format="%Y-%m-%d",
-    ).encode("utf-8")
-    st.download_button(
-        "Download 5-year price data as CSV",
-        data=csv_data,
-        file_name=f"{re.sub(r'[^A-Za-z0-9._-]+', '_', ticker)}-5-year.csv",
-        mime="text/csv",
-        width="stretch",
-    )
-    with st.expander("View daily 5-year price data"):
-        st.dataframe(
-            five_year_history.rename_axis("Date").reset_index(),
-            hide_index=True,
-            width="stretch",
+    if brent_api_error:
+        st.warning(
+            f"OilPriceAPI is unavailable for Brent: {brent_api_error} "
+            "Using Yahoo Finance data as a fallback."
         )
 
-    returns = {label: percent_return(history, sessions) for label, sessions in RETURN_SESSIONS.items()}
-    returns["Year to date"] = ytd_return(history)
+    # st.markdown(
+    #     '<div class="market-section-label">5-year price history</div>',
+    #     unsafe_allow_html=True,
+    # )
+    # five_year_high_date = five_year_history["High"].idxmax()
+    # five_year_low_date = five_year_history["Low"].idxmin()
+    # five_year_high_col, five_year_low_col = st.columns(2)
+    # five_year_high_col.metric(
+    #     f"5-year high ({unit})",
+    #     format_price(float(five_year_history.loc[five_year_high_date, "High"])),
+    # )
+    # five_year_high_col.caption(
+    #     f"Daily high on {pd.Timestamp(five_year_high_date).strftime('%Y-%m-%d')}"
+    # )
+    # five_year_low_col.metric(
+    #     f"5-year low ({unit})",
+    #     format_price(float(five_year_history.loc[five_year_low_date, "Low"])),
+    # )
+    # five_year_low_col.caption(
+    #     f"Daily low on {pd.Timestamp(five_year_low_date).strftime('%Y-%m-%d')}"
+    # )
+    # if history_csv_path is not None:
+    #     st.caption(f"CSV saved to `{history_csv_path.relative_to(Path(__file__).resolve().parent)}`")
+    # csv_data = five_year_history.to_csv(
+    #     index_label="Date",
+    #     date_format="%Y-%m-%d",
+    # ).encode("utf-8")
+    # st.download_button(
+    #     "Download 5-year price data as CSV",
+    #     data=csv_data,
+    #     file_name=f"{re.sub(r'[^A-Za-z0-9._-]+', '_', ticker)}-5-year.csv",
+    #     mime="text/csv",
+    #     width="stretch",
+    # )
+    # with st.expander("View daily 5-year price data", expanded=True):
+    #     st.dataframe(
+    #         five_year_history.rename_axis("Date").reset_index(),
+    #         hide_index=True,
+    #         height=420,
+    #         width="stretch",
+    #     )
+
+    # returns = {label: percent_return(history, sessions) for label, sessions in RETURN_SESSIONS.items()}
+    # returns["Year to date"] = ytd_return(history)
     # st.markdown('<div class="market-section-label">Performance</div>', unsafe_allow_html=True)
     # return_items = list(returns.items())
     # for start in range(0, len(return_items), 3):

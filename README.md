@@ -15,8 +15,19 @@ high/low context.
 The dashboard refreshes its displayed data every 60 seconds. Actual quote timing depends on
 Yahoo Finance availability and can be delayed. Use **Refresh data now** in the sidebar to clear
 the cached prices and headlines immediately. Dollar-denominated prices include a `$` prefix.
+The current Brent price is fetched from OilPriceAPI; Brent history and other market data remain
+from Yahoo Finance. Set `OILPRICEAPI_TOKEN` in the app environment to enable the Brent API quote.
+For local PowerShell sessions, set it before starting Streamlit:
 
-“Current price” is the latest available intraday quote; “Latest close” is the last daily close.
+```powershell
+$env:OILPRICEAPI_TOKEN = "<your OilPriceAPI token>"
+python -m streamlit run app.py
+```
+
+For deployment, add `OILPRICEAPI_TOKEN` as an environment variable in the hosting service.
+
+“Current price” is the latest quote from the configured data source; “Latest close” is the last
+daily close.
 
 Supported shortcuts include crude oil/WTI, Brent, natural gas, gold, silver, copper, platinum,
 palladium, corn, soybeans, and wheat. Enter another Yahoo Finance ticker in the custom field to
@@ -37,4 +48,6 @@ provide context, not verified causal attribution or investment advice.
 
 Deploay here
 
-https://usmarket-als2.onrender.com/
+<!-- https://usmarket-als2.onrender.com/ -->
+
+<!-- 80ZF6ZS0SZQEQWUH -->
