@@ -17,14 +17,19 @@ Yahoo Finance availability and can be delayed. Use **Refresh data now** in the s
 the cached prices and headlines immediately. Dollar-denominated prices include a `$` prefix.
 The current Brent price is fetched from OilPriceAPI; Brent history and other market data remain
 from Yahoo Finance. Set `OILPRICEAPI_TOKEN` in the app environment to enable the Brent API quote.
+WTI's selected one-year high/low use EODHD daily WTI spot prices, while the chart and live quote
+remain Yahoo Finance futures data. EODHD's spot observations may lag by up to a week. The app uses
+EODHD's demo token for WTI by default; set `EODHD_API_TOKEN` to your own token for regular use.
 For local PowerShell sessions, set it before starting Streamlit:
 
 ```powershell
 $env:OILPRICEAPI_TOKEN = "<your OilPriceAPI token>"
+$env:EODHD_API_TOKEN = "<your EODHD token>"
 python -m streamlit run app.py
 ```
 
-For deployment, add `OILPRICEAPI_TOKEN` as an environment variable in the hosting service.
+For deployment, add `OILPRICEAPI_TOKEN` and `EODHD_API_TOKEN` as environment variables in the
+hosting service.
 
 “Current price” is the latest quote from the configured data source; “Latest close” is the last
 daily close.

@@ -118,6 +118,33 @@ def load_five_year_history(ticker: str) -> pd.DataFrame:
     return history
 
 
+@st.cache_data(ttl=45, show_spinner=False)
+def load_wti_spot_history() -> pd.DataFrame:
+    response = requests.get(
+        "https://eodhd.com/api/commodities/historical/WTI",
+        params={
+            "api_token": os.environ.get("EODHD_API_TOKEN", "demo"),
+            "interval": "daily",
+            "fmt": "json",
+        },
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ValueError("EODHD returned an unexpected WTI history response.")
+
+    spot = pd.DataFrame(payload["data"])
+    if not {"date", "value"}.issubset(spot.columns):
+        raise ValueError("EODHD WTI history is missing date or value fields.")
+    spot["Date"] = pd.to_datetime(spot["date"], errors="coerce")
+    spot["Value"] = pd.to_numeric(spot["value"], errors="coerce")
+    spot = spot.dropna(subset=["Date", "Value"]).set_index("Date")[["Value"]].sort_index()
+    if spot.empty:
+        raise ValueError("EODHD returned no valid WTI spot prices.")
+    return spot
+
+
 def save_history_csv(history: pd.DataFrame, ticker: str) -> Path:
     safe_ticker = re.sub(r"[^A-Za-z0-9._-]+", "_", ticker)
     csv_path = Path(__file__).resolve().parent / "data" / "price_history" / f"{safe_ticker}-5-year.csv"
@@ -716,6 +743,7 @@ if st.sidebar.button("Refresh data now", type="primary", width="stretch"):
     load_history.clear()
     load_five_year_history.clear()
     load_current_quote.clear()
+    load_wti_spot_history.clear()
     load_brent_api_quote.clear()
     load_news.clear()
     st.sidebar.success("Fetching the latest available market data.")
@@ -871,9 +899,36 @@ def render_market_dashboard(
         if chart_range == "5 years"
         else history
     )
-    chart = chart_history.tail(CHART_SESSIONS[chart_range]).copy()
-    range_high_date = chart["High"].idxmax()
-    range_low_date = chart["Low"].idxmin()
+    chart = (
+        chart_history.copy()
+        if chart_range == "5 years"
+        else chart_history.tail(CHART_SESSIONS[chart_range]).copy()
+    )
+    wti_spot_range = None
+    if ticker == "CL=F" and chart_range == "1 year":
+        try:
+            wti_spot_history = load_wti_spot_history()
+        except (requests.RequestException, ValueError) as exc:
+            st.error(f"Could not load WTI spot history from EODHD: {exc}")
+            st.stop()
+        today_date = pd.Timestamp(datetime.now().date())
+        one_year_ago = today_date - pd.DateOffset(years=1)
+        wti_spot_range = wti_spot_history.loc[
+            (wti_spot_history.index >= one_year_ago)
+            & (wti_spot_history.index <= today_date)
+        ]
+        if wti_spot_range.empty:
+            st.error("EODHD returned no WTI spot prices for the selected one-year range.")
+            st.stop()
+        range_high_date = wti_spot_range["Value"].idxmax()
+        range_low_date = wti_spot_range["Value"].idxmin()
+        range_high = float(wti_spot_range.loc[range_high_date, "Value"])
+        range_low = float(wti_spot_range.loc[range_low_date, "Value"])
+    else:
+        range_high_date = chart["High"].idxmax()
+        range_low_date = chart["Low"].idxmin()
+        range_high = float(chart.loc[range_high_date, "High"])
+        range_low = float(chart.loc[range_low_date, "Low"])
     range_volume = chart.loc[chart["Volume"].notna() & (chart["Volume"] > 0), "Volume"]
     st.markdown(
         '<div class="market-section-label">Selected chart range</div>',
@@ -882,15 +937,27 @@ def render_market_dashboard(
     range_high_col, range_low_col, range_volume_col = st.columns(3)
    
     range_high_col.metric(
-        f"{chart_range} high ({unit})",
-        format_price(float(chart.loc[range_high_date, "High"])),
+        f"{chart_range} {'spot ' if wti_spot_range is not None else ''}high ({unit})",
+        format_price(range_high),
     )
-    range_high_col.caption(f"Daily high on {pd.Timestamp(range_high_date).strftime('%Y-%m-%d')}")
+    range_high_col.caption(
+        f"{'Daily spot value' if wti_spot_range is not None else 'Daily high'} on "
+        f"{pd.Timestamp(range_high_date).strftime('%Y-%m-%d')}"
+    )
     range_low_col.metric(
-        f"{chart_range} low ({unit})",
-        format_price(float(chart.loc[range_low_date, "Low"])),
+        f"{chart_range} {'spot ' if wti_spot_range is not None else ''}low ({unit})",
+        format_price(range_low),
     )
-    range_low_col.caption(f"Daily low on {pd.Timestamp(range_low_date).strftime('%Y-%m-%d')}")
+    range_low_col.caption(
+        f"{'Daily spot value' if wti_spot_range is not None else 'Daily low'} on "
+        f"{pd.Timestamp(range_low_date).strftime('%Y-%m-%d')}"
+    )
+    if wti_spot_range is not None:
+        st.caption(
+            "WTI one-year range values use EODHD's daily Cushing spot prices. "
+            "The chart and live quote still use Yahoo Finance futures data; "
+            "spot prices may be delayed by up to a week."
+        )
     if range_volume.empty:
         range_volume_col.metric(f"Highest volume · {chart_range}", "Unavailable")
     else:
